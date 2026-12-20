@@ -23,7 +23,7 @@ use tracing::{debug, error};
 
 use crate::query::LogQueryResult;
 use crate::query::{
-    loki_to_sample, logsql_to_sample, prom_to_samples, LokiConn, LogsqlConn, PromQueryConn, MetricsQueryResult, QueryType,
+    loki_to_sample, logsql_to_sample, prom_to_samples, LokiConn, LogsqlConn, LogsqlStatsConn, PromQueryConn, MetricsQueryResult, QueryType,
 };
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -100,11 +100,25 @@ pub struct Dashboard {
     pub span: Option<SpanConfig>,
 }
 
+/// Where a graph plot gets its data.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub enum MetricsBackend {
+    /// A PromQL query against a Prometheus compatible source.
+    #[default]
+    #[serde(rename = "prometheus")]
+    Prometheus,
+    /// A LogsQL query with a `stats` pipe against VictoriaLogs.
+    #[serde(rename = "victorialogs")]
+    VictoriaLogs,
+}
+
 #[derive(Deserialize)]
 pub struct SubPlot {
     pub source: String,
     pub query: String,
     pub config: PlotConfig,
+    #[serde(default)]
+    pub backend: MetricsBackend,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -152,19 +166,37 @@ pub struct LogStream {
     pub log_backend: LogBackend,
 }
 
-pub async fn prom_query_data<'a>(
+pub async fn graph_query_data<'a>(
     graph: &Graph,
     dash: &Dashboard,
     query_span: Option<SpanConfig>,
     filters: &Option<HashMap<&'a str, &'a str>>,
 ) -> Result<Vec<MetricsQueryResult>> {
-    let connections = graph.get_query_connections(&dash.span, &query_span, filters);
+    let span = resolve_span(&query_span, &graph.span, &dash.span);
     let mut data = Vec::new();
-    for conn in connections {
-        data.push(prom_to_samples(
-            conn.get_results().await?.data().clone(),
-            conn.meta,
-        ));
+    for plot in graph.plots.iter() {
+        debug!(
+            query = plot.query,
+            source = plot.source,
+            backend = ?plot.backend,
+            filters = ?filters,
+            "Running graph plot query",
+        );
+        let result = match plot.backend {
+            MetricsBackend::Prometheus => {
+                let conn = graph.get_prom_query_connection(plot, span, filters);
+                prom_to_samples(conn.get_results().await?.data().clone(), conn.meta)
+            }
+            // The viewer filters are PromQL label matchers, so they do not
+            // apply to LogsQL plots.
+            MetricsBackend::VictoriaLogs => {
+                graph
+                    .get_victorialogs_stats_connection(plot, span)
+                    .get_results()
+                    .await?
+            }
+        };
+        data.push(result);
     }
     Ok(data)
 }
@@ -266,36 +298,42 @@ fn resolve_span(
 }
 
 impl Graph {
-    pub fn get_query_connections<'conn, 'graph: 'conn>(
+    fn get_prom_query_connection<'conn, 'graph: 'conn>(
         &'graph self,
-        dash_span: &'graph Option<SpanConfig>,
-        query_span: &'graph Option<SpanConfig>,
+        plot: &'graph SubPlot,
+        span: Option<(DateTime<Utc>, Duration, Duration)>,
         filters: &'graph Option<HashMap<&'graph str, &'graph str>>,
-    ) -> Vec<PromQueryConn<'conn>> {
-        let mut conns = Vec::new();
-        for plot in self.plots.iter() {
-            debug!(
-                query = plot.query,
-                source = plot.source,
-                filters = ?filters,
-                "Getting query connection for graph",
-            );
-            let mut conn = PromQueryConn::new(
-                &plot.source,
-                &plot.query,
-                self.query_type.clone(),
-                plot.config.clone(),
-            );
-            if let Some(filters) = filters {
-                debug!(?filters, "query connection with filters");
-                conn = conn.with_filters(filters);
-            }
-            if let Some((end, duration, step_duration)) = resolve_span(query_span, &self.span, dash_span) {
-                conn = conn.with_span(end, duration, step_duration);
-            }
-            conns.push(conn);
+    ) -> PromQueryConn<'conn> {
+        let mut conn = PromQueryConn::new(
+            &plot.source,
+            &plot.query,
+            self.query_type.clone(),
+            plot.config.clone(),
+        );
+        if let Some(filters) = filters {
+            conn = conn.with_filters(filters);
         }
-        conns
+        if let Some((end, duration, step_duration)) = span {
+            conn = conn.with_span(end, duration, step_duration);
+        }
+        conn
+    }
+
+    fn get_victorialogs_stats_connection<'conn, 'graph: 'conn>(
+        &'graph self,
+        plot: &'graph SubPlot,
+        span: Option<(DateTime<Utc>, Duration, Duration)>,
+    ) -> LogsqlStatsConn<'conn> {
+        let mut conn = LogsqlStatsConn::new(
+            &plot.source,
+            &plot.query,
+            self.query_type.clone(),
+            plot.config.clone(),
+        );
+        if let Some((end, duration, step_duration)) = span {
+            conn = conn.with_span(end, duration, step_duration);
+        }
+        conn
     }
 }
 

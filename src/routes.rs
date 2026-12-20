@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
 use crate::dashboard::{
-    log_query_data, prom_query_data, AxisDefinition, Dashboard, Graph, SpanConfig, Orientation, LogStream,
+    log_query_data, graph_query_data, AxisDefinition, Dashboard, Graph, SpanConfig, Orientation, LogStream,
 };
 use crate::query::{self, MetricsQueryResult, LogQueryResult};
 
@@ -89,7 +89,7 @@ pub async fn graph_query(
         .and_then(|graphs| graphs.get(graph_idx))
         .ok_or(StatusCode::NOT_FOUND)?;
     let filters = query_to_filterset(&query);
-    let plots = prom_query_data(graph, dash, query_to_span_config(&query), &filters)
+    let plots = graph_query_data(graph, dash, query_to_span_config(&query), &filters)
         .await
         .map_err(|e| {
             error!(err=?e, "Graph query failed");

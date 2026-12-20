@@ -14,7 +14,7 @@
 use anyhow;
 use axum::{self, extract::State, routing::*, Router};
 use clap::{self, Parser, ValueEnum};
-use dashboard::{prom_query_data, log_query_data, Dashboard};
+use dashboard::{graph_query_data, log_query_data, Dashboard};
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
@@ -53,7 +53,7 @@ struct Cli {
 async fn validate(dash: &Dashboard) -> anyhow::Result<()> {
     if let Some(ref graphs) = dash.graphs {
         for graph in graphs.iter() {
-            let data = prom_query_data(graph, &dash, None, &None).await;
+            let data = graph_query_data(graph, &dash, None, &None).await;
             if data.is_err() {
                 error!(err=?data, "Invalid dashboard graph query or queries");
             }

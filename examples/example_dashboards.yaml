@@ -65,6 +65,23 @@
     end: now
     duration: 1h
     step_duration: 5min
+  graphs:
+    - title: http requests by status
+      query_type: Range
+      legend_orientation: h
+      yaxes:
+        - anchor: "y"
+      plots:
+        - source: http://vindler:3100
+          # Graph a LogsQL query against VictoriaLogs. The query must end in a
+          # stats pipe. Each stats by() field becomes a label. Range graphs get
+          # one point per step_duration. The FILTERS placeholder is not
+          # supported for this backend.
+          backend: victorialogs # Defaults to prometheus.
+          query: |
+            {job="http_access_logs", filename="/var/log/caddy/access.log"} | unpack_json from _msg fields (status) | stats by (status) count() requests
+          config:
+            name_format: "`${labels.status}`"
   logs:
     - title: Systemd Service Logs
       log_backend: victorialogs

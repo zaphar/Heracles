@@ -19,9 +19,10 @@ use reqwest;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
+use crate::dashboard::PlotConfig;
 use crate::query::Table;
 
-use super::{LogLine, LogQueryResult, QueryType, TimeSpan};
+use super::{DataPoint, LogLine, LogQueryResult, MetricsQueryResult, QueryType, TimeSpan};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct LogsqlResult {
@@ -189,4 +190,194 @@ impl<'conn> LogsqlConn<'conn> {
         Ok(results)
     }
 
+}
+
+const STATS_QUERY_API_PATH: &str = "/select/logsql/stats_query";
+const STATS_QUERY_RANGE_API_PATH: &str = "/select/logsql/stats_query_range";
+
+/// The body of a VictoriaLogs stats_query or stats_query_range response. It
+/// has the same shape as a Prometheus query response.
+#[derive(Deserialize, Debug)]
+struct StatsResponse {
+    status: String,
+    data: StatsData,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "resultType", content = "result", rename_all = "lowercase")]
+enum StatsData {
+    Matrix(Vec<StatsSeries>),
+    Vector(Vec<StatsSample>),
+}
+
+#[derive(Deserialize, Debug)]
+struct StatsSeries {
+    metric: HashMap<String, String>,
+    values: Vec<(f64, String)>,
+}
+
+#[derive(Deserialize, Debug)]
+struct StatsSample {
+    metric: HashMap<String, String>,
+    value: (f64, String),
+}
+
+fn stats_point((timestamp, value): (f64, String)) -> Result<DataPoint> {
+    let value = value
+        .parse::<f64>()
+        .map_err(|e| anyhow::anyhow!("Invalid stats value {:?}: {}", value, e))?;
+    Ok(DataPoint { timestamp, value })
+}
+
+fn stats_to_samples(body: &str, meta: PlotConfig) -> Result<MetricsQueryResult> {
+    let response: StatsResponse = serde_json::from_str(body)?;
+    if response.status != "success" {
+        anyhow::bail!("VictoriaLogs stats query returned status: {}", response.status);
+    }
+    Ok(match response.data {
+        StatsData::Matrix(series) => MetricsQueryResult::Series(
+            series
+                .into_iter()
+                .map(|s| {
+                    let points = s
+                        .values
+                        .into_iter()
+                        .map(stats_point)
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((s.metric, meta.clone(), points))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        StatsData::Vector(samples) => MetricsQueryResult::Scalar(
+            samples
+                .into_iter()
+                .map(|s| Ok((s.metric, meta.clone(), stats_point(s.value)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
+}
+
+/// A graph plot that gets its data from a LogsQL query with a `stats` pipe.
+/// Range graphs use stats_query_range, with one point for each step. Scalar
+/// graphs use stats_query at the end of the span.
+pub struct LogsqlStatsConn<'conn> {
+    url: &'conn str,
+    query: &'conn str,
+    query_type: QueryType,
+    span: Option<TimeSpan>,
+    pub meta: PlotConfig,
+}
+
+impl<'conn> LogsqlStatsConn<'conn> {
+    pub fn new<'a: 'conn>(
+        url: &'a str,
+        query: &'a str,
+        query_type: QueryType,
+        meta: PlotConfig,
+    ) -> Self {
+        Self {
+            url,
+            query,
+            query_type,
+            span: None,
+            meta,
+        }
+    }
+
+    pub fn with_span(
+        mut self,
+        end: DateTime<Utc>,
+        duration: chrono::Duration,
+        step: chrono::Duration,
+    ) -> Self {
+        self.span = Some(TimeSpan {
+            end,
+            duration,
+            step_seconds: step.num_seconds(),
+        });
+        self
+    }
+
+    pub async fn get_results(self) -> Result<MetricsQueryResult> {
+        // With no span, use the same default as the Prometheus plots: the
+        // last 10 minutes in 30 second steps.
+        let (end, duration, step_seconds) = match &self.span {
+            Some(span) => (span.end, span.duration, span.step_seconds),
+            None => (Utc::now(), chrono::Duration::minutes(10), 30),
+        };
+        let mut form_data = vec![("query", self.query.to_string())];
+        let path = match self.query_type {
+            QueryType::Range => {
+                form_data.push(("start", (end - duration).to_rfc3339()));
+                form_data.push(("end", end.to_rfc3339()));
+                form_data.push(("step", format!("{}s", step_seconds)));
+                STATS_QUERY_RANGE_API_PATH
+            }
+            QueryType::Scalar => {
+                form_data.push(("time", end.to_rfc3339()));
+                STATS_QUERY_API_PATH
+            }
+        };
+        let url = format!("{}{}", self.url.trim_end_matches('/'), path);
+        debug!(?url, ?form_data, "Sending VictoriaLogs stats query");
+        let response = reqwest::Client::new()
+            .post(url)
+            .form(&form_data)
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("VictoriaLogs stats query failed with {}: {}", status, body);
+        }
+        stats_to_samples(&body, self.meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> PlotConfig {
+        serde_json::from_str("{}").unwrap()
+    }
+
+    #[test]
+    fn stats_matrix_becomes_series() {
+        let body = r#"{"status":"success","data":{"resultType":"matrix","result":[
+            {"metric":{"__name__":"requests","ua":"curl/8.0","status":"200"},
+             "values":[[1797656400,"2"],[1797658200,"5"]]}]}}"#;
+        match stats_to_samples(body, meta()).unwrap() {
+            MetricsQueryResult::Series(series) => {
+                assert_eq!(series.len(), 1);
+                let (labels, _, points) = &series[0];
+                assert_eq!(labels.get("ua").map(String::as_str), Some("curl/8.0"));
+                assert_eq!(labels.get("status").map(String::as_str), Some("200"));
+                assert_eq!(points.len(), 2);
+                assert_eq!(points[1].timestamp, 1797658200.0);
+                assert_eq!(points[1].value, 5.0);
+            }
+            _ => panic!("expected a Series result"),
+        }
+    }
+
+    #[test]
+    fn stats_vector_becomes_scalar() {
+        let body = r#"{"status":"success","data":{"resultType":"vector","result":[
+            {"metric":{"__name__":"requests","status":"404"},"value":[1797658200,"7"]}]}}"#;
+        match stats_to_samples(body, meta()).unwrap() {
+            MetricsQueryResult::Scalar(samples) => {
+                assert_eq!(samples.len(), 1);
+                assert_eq!(samples[0].2.value, 7.0);
+            }
+            _ => panic!("expected a Scalar result"),
+        }
+    }
+
+    #[test]
+    fn stats_bad_value_is_an_error() {
+        let body = r#"{"status":"success","data":{"resultType":"vector","result":[
+            {"metric":{},"value":[1797658200,"many"]}]}}"#;
+        assert!(stats_to_samples(body, meta()).is_err());
+    }
 }
